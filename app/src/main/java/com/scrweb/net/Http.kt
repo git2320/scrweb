@@ -1,9 +1,15 @@
 package com.scrweb.net
 
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 data class Fetched(
     val url: String,
@@ -38,8 +44,8 @@ class Http(
         .retryOnConnectionFailure(true)
         .build()
 
-    suspend fun get(url: String, maxBytes: Int = DEFAULT_MAX_BYTES): Fetched? {
-        return try {
+    suspend fun get(url: String, maxBytes: Int = DEFAULT_MAX_BYTES): Fetched? =
+        suspendCancellableCoroutine { continuation ->
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", userAgent)
@@ -50,22 +56,51 @@ class Http(
                 )
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body ?: return null
-                if (body.contentLength() > maxBytes) return null
-                val bytes = readLimited(body.byteStream(), maxBytes) ?: return null
-                if (bytes.isEmpty()) return null
-                Fetched(
-                    url = response.request.url.toString(),
-                    contentType = body.contentType()?.toString(),
-                    bytes = bytes
-                )
+
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                    // ignored
+                }
             }
-        } catch (_: Exception) {
-            null
+
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                null
+                            } else {
+                                val body = resp.body
+                                if (body == null || body.contentLength() > maxBytes) {
+                                    null
+                                } else {
+                                    val bytes = readLimited(body.byteStream(), maxBytes)
+                                    if (bytes == null || bytes.isEmpty()) {
+                                        null
+                                    } else {
+                                        Fetched(
+                                            url = resp.request.url.toString(),
+                                            contentType = body.contentType()?.toString(),
+                                            bytes = bytes
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (continuation.isActive) continuation.resume(result)
+                }
+            })
         }
-    }
 
     private fun readLimited(input: java.io.InputStream, max: Int): ByteArray? {
         val out = ByteArrayOutputStream()

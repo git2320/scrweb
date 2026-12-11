@@ -441,7 +441,7 @@ private fun DownloadProgressCard(crawl: CrawlManager.State, onCancel: () -> Unit
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            TextButton(onClick = onCancel) { Text("Cancel download") }
+            TextButton(onClick = onCancel) { Text("Pause download") }
         }
     }
 }

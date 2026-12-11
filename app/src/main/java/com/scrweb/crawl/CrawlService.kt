@@ -214,7 +214,7 @@ class CrawlService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(0, 0, indeterminate)
-            .addAction(0, "Cancel", cancelIntent)
+            .addAction(0, "Pause", cancelIntent)
             .build()
     }
 
