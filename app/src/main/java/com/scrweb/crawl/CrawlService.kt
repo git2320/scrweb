@@ -59,7 +59,8 @@ class CrawlService : Service() {
             depth = request.getIntExtra(EXTRA_DEPTH, 2),
             maxPages = request.getIntExtra(EXTRA_MAX_PAGES, 200),
             useSitemap = request.getBooleanExtra(EXTRA_SITEMAP, true),
-            downloadVideos = request.getBooleanExtra(EXTRA_DOWNLOAD_VIDEOS, false)
+            downloadVideos = request.getBooleanExtra(EXTRA_DOWNLOAD_VIDEOS, false),
+            allowExternalAssets = request.getBooleanExtra(EXTRA_EXTERNAL_ASSETS, true)
         )
 
         createChannel()
@@ -250,6 +251,7 @@ class CrawlService : Service() {
         private const val EXTRA_MAX_PAGES = "max_pages"
         private const val EXTRA_SITEMAP = "sitemap"
         private const val EXTRA_DOWNLOAD_VIDEOS = "download_videos"
+        private const val EXTRA_EXTERNAL_ASSETS = "external_assets"
         private const val EXTRA_RESUME_ID = "resume_site_id"
 
         fun start(context: Context, url: String, options: CrawlOptions) {
@@ -259,6 +261,7 @@ class CrawlService : Service() {
                 .putExtra(EXTRA_MAX_PAGES, options.maxPages)
                 .putExtra(EXTRA_SITEMAP, options.useSitemap)
                 .putExtra(EXTRA_DOWNLOAD_VIDEOS, options.downloadVideos)
+                .putExtra(EXTRA_EXTERNAL_ASSETS, options.allowExternalAssets)
             ContextCompat.startForegroundService(context, intent)
         }
 

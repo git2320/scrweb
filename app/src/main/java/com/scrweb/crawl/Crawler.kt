@@ -1,6 +1,8 @@
 package com.scrweb.crawl
 
 import com.scrweb.data.IndexStore
+import com.scrweb.data.PageRecord
+import com.scrweb.data.SearchStore
 import com.scrweb.data.SiteInfo
 import com.scrweb.net.Http
 import kotlinx.coroutines.CancellationException
@@ -28,7 +30,8 @@ data class CrawlOptions(
     val maxPages: Int = 200,
     val useSitemap: Boolean = true,
     val maxAssetBytes: Int = 20 * 1024 * 1024,
-    val downloadVideos: Boolean = false
+    val downloadVideos: Boolean = false,
+    val allowExternalAssets: Boolean = true
 )
 
 data class CrawlProgress(
@@ -62,6 +65,7 @@ class Crawler(
         ?: UUID.randomUUID().toString().replace("-", "").take(12)
     private val dir = index.siteDir(siteId).also { it.mkdirs() }
     private val stateStore = CrawlStateStore(dir)
+    private val searchStore = SearchStore(dir)
     private val http = Http()
     private var createdAt = System.currentTimeMillis()
 
@@ -74,6 +78,7 @@ class Crawler(
     private var pageCount = 0
     private var assetCount = 0
     private var totalBytes = 0L
+    private var wordCount = 0
     private var siteTitle = ""
     private var startUrl = ""
     private var host = ""
@@ -88,7 +93,8 @@ class Crawler(
         dir,
         siteId,
         initialOptions.maxAssetBytes,
-        initialOptions.downloadVideos
+        initialOptions.downloadVideos,
+        initialOptions.allowExternalAssets
     ) { size ->
         synchronized(lock) {
             assetCount++
@@ -142,7 +148,8 @@ class Crawler(
             depth = state.depth,
             maxPages = state.maxPages,
             useSitemap = state.useSitemap,
-            downloadVideos = state.downloadVideos
+            downloadVideos = state.downloadVideos,
+            allowExternalAssets = state.allowExternalAssets
         )
         startUrl = state.startUrl
         host = state.host
@@ -151,6 +158,7 @@ class Crawler(
         pageCount = state.pageCount
         assetCount = state.assetCount
         totalBytes = state.bytes
+        wordCount = state.wordCount
         startPageFile = state.startPageFile
         lastPageUrl = state.lastPageUrl
         lastPageFile = state.lastPageFile
@@ -264,8 +272,8 @@ class Crawler(
         val doc = PageProcessor.parse(fetched.bytes, fetched.contentType, fetched.url)
         PageProcessor.prepare(doc)
 
+        val title = pageTitle(doc, url)
         if (siteTitle.isBlank()) {
-            val title = pageTitle(doc, url)
             synchronized(lock) {
                 if (siteTitle.isBlank()) siteTitle = title
             }
@@ -302,7 +310,16 @@ class Crawler(
         val fileName = UrlTools.pageFileName(url)
         val outFile = File(dir, fileName)
         outFile.writeText(doc.outerHtml(), Charsets.UTF_8)
-        synchronized(lock) { totalBytes += outFile.length() }
+
+        val text = doc.body()?.text().orEmpty()
+        searchStore.append(
+            PageRecord(url = url, file = fileName, title = title, text = text)
+        )
+
+        synchronized(lock) {
+            totalBytes += outFile.length()
+            if (text.isNotBlank()) wordCount += text.count { it == ' ' } + 1
+        }
         return fileName
     }
 
@@ -312,7 +329,8 @@ class Crawler(
         fun add(raw: String) {
             val absolute = UrlTools.resolve(pageUrl, raw) ?: return
             val norm = UrlTools.normalize(absolute) ?: return
-            if (!UrlTools.sameSite(norm, pageUrl) || UrlTools.isBlocked(norm)) return
+            if (UrlTools.isBlocked(norm)) return
+            if (!options.allowExternalAssets && !UrlTools.sameSite(norm, pageUrl)) return
             candidates.add(norm)
         }
 
@@ -443,11 +461,13 @@ class Crawler(
                     maxPages = options.maxPages,
                     useSitemap = options.useSitemap,
                     downloadVideos = options.downloadVideos,
+                    allowExternalAssets = options.allowExternalAssets,
                     queue = pending,
                     visited = stillVisited,
                     pageCount = pageCount,
                     assetCount = assetCount,
                     bytes = totalBytes,
+                    wordCount = wordCount,
                     startPageFile = startPageFile,
                     lastPageUrl = lastPageUrl.ifBlank { startUrl },
                     lastPageFile = lastPageFile
@@ -459,6 +479,7 @@ class Crawler(
 
     private fun finalize(): SiteInfo = synchronized(lock) {
         stateStore.clear()
+        searchStore.markComplete()
         val site = snapshot(true)
         index.upsert(site)
         completed = true
@@ -478,7 +499,8 @@ class Crawler(
         startPageFile = startPageFile,
         lastPageUrl = lastPageUrl.ifBlank { startUrl },
         lastPageFile = lastPageFile.ifBlank { startPageFile },
-        complete = complete
+        complete = complete,
+        wordCount = wordCount
     )
 
     private companion object {
@@ -497,6 +519,7 @@ private class AssetStore(
     private val siteId: String,
     private val maxBytes: Int,
     private val downloadVideos: Boolean,
+    private val allowExternalAssets: Boolean,
     private val onSaved: (Long) -> Unit
 ) {
     private val saved = ConcurrentHashMap<String, String>()
@@ -536,7 +559,8 @@ private class AssetStore(
             val rewritten = PageProcessor.rewriteCssUrls(css) { raw ->
                 val absolute = UrlTools.resolve(fetched.url, raw) ?: return@rewriteCssUrls null
                 val nested = UrlTools.normalize(absolute) ?: return@rewriteCssUrls null
-                if (!UrlTools.sameSite(nested, fetched.url) || UrlTools.isBlocked(nested)) {
+                val sameHost = UrlTools.sameSite(nested, fetched.url)
+                if (UrlTools.isBlocked(nested) || (!sameHost && !allowExternalAssets)) {
                     null
                 } else {
                     save(nested, depth + 1)?.let { UrlTools.assetLocalUrl(siteId, it) }

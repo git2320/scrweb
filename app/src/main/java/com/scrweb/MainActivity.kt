@@ -51,6 +51,7 @@ private fun ScrwebApp() {
 
     var sites by remember { mutableStateOf(store.list()) }
     var openedSiteId by rememberSaveable { mutableStateOf<String?>(null) }
+    var openedFile by rememberSaveable { mutableStateOf<String?>(null) }
     val crawl by CrawlManager.state.collectAsState()
     val snackbarHost = remember { SnackbarHostState() }
 
@@ -59,7 +60,7 @@ private fun ScrwebApp() {
             sites = store.list()
             val saved = crawl.siteId?.let { store.get(it) }
             if (saved != null) {
-                snackbarHost.showSnackbar("Saved ${saved.pageCount} pages of ${saved.title}")
+                snackbarHost.showSnackbar("Saved ${saved.pageCount} pages of ${saved.displayTitle}")
             }
         }
     }
@@ -78,11 +79,16 @@ private fun ScrwebApp() {
     if (openedSite != null) {
         ReaderScreen(
             site = openedSite,
-            onBack = { openedSiteId = null },
+            initialFile = openedFile,
+            onBack = {
+                openedSiteId = null
+                openedFile = null
+            },
             onDelete = { site ->
                 store.delete(site.id)
                 sites = store.list()
                 openedSiteId = null
+                openedFile = null
             }
         )
     } else {
@@ -91,9 +97,20 @@ private fun ScrwebApp() {
             crawl = crawl,
             settings = settings,
             snackbarHost = snackbarHost,
-            onOpen = { openedSiteId = it.id },
+            onOpen = {
+                openedFile = null
+                openedSiteId = it.id
+            },
+            onOpenPage = { site, file ->
+                openedFile = file
+                openedSiteId = site.id
+            },
             onDelete = { site ->
                 store.delete(site.id)
+                sites = store.list()
+            },
+            onRename = { site, name ->
+                store.rename(site.id, name)
                 sites = store.list()
             },
             onResume = { site -> CrawlService.resume(context, site.id) },

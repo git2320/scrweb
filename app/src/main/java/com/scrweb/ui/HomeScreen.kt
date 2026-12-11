@@ -1,11 +1,16 @@
 package com.scrweb.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,8 +28,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -32,6 +39,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,9 +78,20 @@ import androidx.core.content.ContextCompat
 import com.scrweb.crawl.CrawlManager
 import com.scrweb.crawl.CrawlOptions
 import com.scrweb.crawl.UrlTools
+import com.scrweb.data.IndexStore
+import com.scrweb.data.SearchHit
 import com.scrweb.data.Settings
+import com.scrweb.data.SiteExporter
 import com.scrweb.data.SiteInfo
+import com.scrweb.data.SiteSearch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+private const val SORT_RECENT = 0
+private const val SORT_NAME = 1
+private const val SORT_SIZE = 2
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,7 +101,9 @@ fun HomeScreen(
     settings: Settings,
     snackbarHost: SnackbarHostState,
     onOpen: (SiteInfo) -> Unit,
+    onOpenPage: (SiteInfo, String) -> Unit,
     onDelete: (SiteInfo) -> Unit,
+    onRename: (SiteInfo, String) -> Unit,
     onResume: (SiteInfo) -> Unit,
     onStart: (String, CrawlOptions) -> Unit,
     onCancel: () -> Unit,
@@ -97,11 +120,56 @@ fun HomeScreen(
     var showHelp by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var downloadVideos by rememberSaveable { mutableStateOf(settings.downloadVideos) }
+    var crossHostAssets by rememberSaveable { mutableStateOf(settings.crossHostAssets) }
+    var wifiOnly by rememberSaveable { mutableStateOf(settings.wifiOnly) }
     var deleteTarget by remember { mutableStateOf<SiteInfo?>(null) }
+    var renameTarget by remember { mutableStateOf<SiteInfo?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var sortMode by rememberSaveable { mutableIntStateOf(SORT_RECENT) }
 
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* download continues either way */ }
+
+    val trimmedQuery = query.trim()
+
+    LaunchedEffect(trimmedQuery, sites) {
+        if (trimmedQuery.isBlank()) {
+            hits = emptyList()
+            return@LaunchedEffect
+        }
+        hits = withContext(Dispatchers.IO) {
+            val store = IndexStore(context)
+            SiteSearch.search(store.list(), { id -> store.siteDir(id) }, trimmedQuery)
+        }
+    }
+
+    fun onUnmeteredNetwork(): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = manager.activeNetwork ?: return false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    fun mayDownload(): Boolean {
+        if (settings.wifiOnly && !onUnmeteredNetwork()) {
+            scope.launch {
+                snackbarHost.showSnackbar(
+                    "Wi-Fi only is on. Connect to Wi-Fi or switch it off in Settings."
+                )
+            }
+            return false
+        }
+        return true
+    }
+
+    fun resumeSite(site: SiteInfo) {
+        if (!mayDownload()) return
+        onResume(site)
+    }
 
     fun startDownload() {
         if (crawl.running) return
@@ -110,6 +178,7 @@ fun HomeScreen(
             scope.launch { snackbarHost.showSnackbar("Enter a website address first") }
             return
         }
+        if (!mayDownload()) return
         if (Build.VERSION.SDK_INT >= 33) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -127,8 +196,8 @@ fun HomeScreen(
             sites.firstOrNull { !it.complete && UrlTools.normalize(it.startUrl) == target }
         }
         if (resumable != null) {
-            scope.launch { snackbarHost.showSnackbar("Resuming “${resumable.title}”") }
-            onResume(resumable)
+            scope.launch { snackbarHost.showSnackbar("Resuming “${resumable.displayTitle}”") }
+            resumeSite(resumable)
             return
         }
 
@@ -138,9 +207,40 @@ fun HomeScreen(
                 depth = depth,
                 maxPages = maxPages,
                 useSitemap = sitemap,
-                downloadVideos = downloadVideos
+                downloadVideos = downloadVideos,
+                allowExternalAssets = crossHostAssets
             )
         )
+    }
+
+    fun exportSite(site: SiteInfo) {
+        scope.launch {
+            snackbarHost.showSnackbar("Packing “${site.displayTitle}”…")
+            val archive = withContext(Dispatchers.IO) {
+                SiteExporter.export(context, site, IndexStore(context).siteDir(site.id))
+            }
+            if (archive == null) {
+                snackbarHost.showSnackbar("Could not create the ZIP archive.")
+            } else {
+                shareZip(context, archive, site.displayTitle)
+            }
+        }
+    }
+
+    val sortedSites = remember(sites, sortMode) {
+        when (sortMode) {
+            SORT_NAME -> sites.sortedBy { it.displayTitle.lowercase(Locale.US) }
+            SORT_SIZE -> sites.sortedByDescending { it.bytes }
+            else -> sites.sortedByDescending { it.updatedAt }
+        }
+    }
+    val visibleSites = remember(sortedSites, trimmedQuery) {
+        if (trimmedQuery.isBlank()) sortedSites
+        else sortedSites.filter {
+            it.displayTitle.contains(trimmedQuery, ignoreCase = true) ||
+                it.host.contains(trimmedQuery, ignoreCase = true) ||
+                it.startUrl.contains(trimmedQuery, ignoreCase = true)
+        }
     }
 
     Scaffold(
@@ -316,13 +416,36 @@ fun HomeScreen(
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Saved websites", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "${sites.size}",
+                        if (sites.isEmpty()) "" else
+                            "${sites.size} · ${formatBytes(sites.sumOf { it.bytes })}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (sites.isNotEmpty()) {
+                item {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Search saved articles") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { query = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)
                     )
                 }
             }
@@ -346,13 +469,90 @@ fun HomeScreen(
                 }
             }
 
-            items(sites, key = { it.id }) { site ->
-                SiteCard(
-                    site = site,
-                    onOpen = { onOpen(site) },
-                    onDelete = { deleteTarget = site },
-                    onResume = { onResume(site) }
-                )
+            if (trimmedQuery.isNotBlank()) {
+                if (hits.isNotEmpty()) {
+                    item {
+                        SectionHeader("Articles", hits.size.toString())
+                    }
+                    items(hits, key = { "hit-${it.siteId}-${it.file}" }) { hit ->
+                        val site = sites.firstOrNull { it.id == hit.siteId }
+                        SearchHitCard(
+                            hit = hit,
+                            onClick = { if (site != null) onOpenPage(site, hit.file) }
+                        )
+                    }
+                }
+                if (visibleSites.isNotEmpty()) {
+                    item { SectionHeader("Websites", visibleSites.size.toString()) }
+                    items(visibleSites, key = { "site-${it.id}" }) { site ->
+                        SiteCard(
+                            site = site,
+                            onOpen = { onOpen(site) },
+                            onDelete = { deleteTarget = site },
+                            onResume = { resumeSite(site) },
+                            onRename = {
+                                renameTarget = site
+                                renameText = site.customTitle
+                            },
+                            onExport = { exportSite(site) }
+                        )
+                    }
+                }
+                if (hits.isEmpty() && visibleSites.isEmpty()) {
+                    item {
+                        Card {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "No matches for “$trimmedQuery”",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    "Search looks inside every saved article. Try a shorter word.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (sites.isNotEmpty()) {
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = sortMode == SORT_RECENT,
+                                onClick = { sortMode = SORT_RECENT },
+                                label = { Text("Recent") }
+                            )
+                            FilterChip(
+                                selected = sortMode == SORT_NAME,
+                                onClick = { sortMode = SORT_NAME },
+                                label = { Text("A–Z") }
+                            )
+                            FilterChip(
+                                selected = sortMode == SORT_SIZE,
+                                onClick = { sortMode = SORT_SIZE },
+                                label = { Text("Largest") }
+                            )
+                        }
+                    }
+                    items(sortedSites, key = { it.id }) { site ->
+                        SiteCard(
+                            site = site,
+                            onOpen = { onOpen(site) },
+                            onDelete = { deleteTarget = site },
+                            onResume = { resumeSite(site) },
+                            onRename = {
+                                renameTarget = site
+                                renameText = site.customTitle
+                            },
+                            onExport = { exportSite(site) }
+                        )
+                    }
+                }
             }
 
             item { Spacer(Modifier.height(24.dp)) }
@@ -364,35 +564,45 @@ fun HomeScreen(
             onDismissRequest = { showSettings = false },
             title = { Text("Settings") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Download videos & audio",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                "Off: only pictures, GIFs and page resources are saved. " +
-                                    "On: videos and audio are downloaded too.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SettingSwitch(
+                        title = "Download videos & audio",
+                        description = "Off: only pictures, GIFs and page resources are saved. " +
+                            "On: videos and audio are downloaded too.",
+                        checked = downloadVideos,
+                        onChange = {
+                            downloadVideos = it
+                            settings.downloadVideos = it
                         }
-                        Switch(
-                            checked = downloadVideos,
-                            onCheckedChange = {
-                                downloadVideos = it
-                                settings.downloadVideos = it
-                            }
-                        )
-                    }
+                    )
+                    HorizontalDivider()
+                    SettingSwitch(
+                        title = "Images from other websites",
+                        description = "Many sites keep pictures, icons and fonts on a separate " +
+                            "CDN. On: save them so pages look complete offline.",
+                        checked = crossHostAssets,
+                        onChange = {
+                            crossHostAssets = it
+                            settings.crossHostAssets = it
+                        }
+                    )
+                    HorizontalDivider()
+                    SettingSwitch(
+                        title = "Download on Wi-Fi only",
+                        description = "Blocks new downloads and resumes on mobile data.",
+                        checked = wifiOnly,
+                        onChange = {
+                            wifiOnly = it
+                            settings.wifiOnly = it
+                        }
+                    )
                     HorizontalDivider()
                     Text(
-                        "Applies to new downloads. A paused download keeps the media " +
-                            "setting it started with.",
+                        "Download options apply to new downloads. A paused download keeps " +
+                            "the settings it started with.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -409,7 +619,10 @@ fun HomeScreen(
             onDismissRequest = { showHelp = false },
             title = { Text("How scrweb works") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         "scrweb downloads a whole website into this app. Every saved page, " +
                             "image and stylesheet stays on your phone, so reading works in " +
@@ -419,12 +632,13 @@ fun HomeScreen(
                     Text("• Articles linked from an article are downloaded too, along with their pictures.")
                     Text("• Scripts, iframes, trackers and common ad containers are removed.")
                     Text("• Sitemap reading finds articles that are not linked from the home page.")
-                    Text("• Pages and pictures download in parallel; pause any time and tap Resume on the site card to continue later.")
-                    Text("• Pictures and GIFs are always saved. Videos and audio are off by default — enable them in Settings.")
-                    Text("• Pages that point to another website are opened in your browser instead.")
+                    Text("• Pages, pictures and styles download in parallel; pause any time and tap Resume.")
+                    Text("• Search looks inside every saved article, even offline.")
+                    Text("• Tap Aa while reading to change text size and switch to light, sepia or dark.")
+                    Text("• Pictures and GIFs are saved by default; videos and audio are off in Settings.")
+                    Text("• Export any site as a ZIP from its ⋮ menu to back it up or share it.")
                     Text(
-                        "Limits: videos and content that only appears after tapping or logging in " +
-                            "cannot be saved.",
+                        "Limits: pages that only work after logging in or tapping cannot be saved.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -436,21 +650,129 @@ fun HomeScreen(
         )
     }
 
+    renameTarget?.let { site ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename website") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = renameText,
+                        onValueChange = { renameText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Name") },
+                        placeholder = { Text(site.title) },
+                        singleLine = true
+                    )
+                    Text(
+                        "Leave it empty to go back to the original page title.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = site
+                    val name = renameText.trim()
+                    renameTarget = null
+                    onRename(target, name)
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     deleteTarget?.let { site ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("Delete offline copy?") },
-            text = { Text("“${site.title}” and all its saved files will be removed from this phone.") },
+            text = { Text("“${site.displayTitle}” and all its saved files will be removed from this phone.") },
             confirmButton = {
                 TextButton(onClick = {
+                    val target = site
                     deleteTarget = null
-                    onDelete(site)
+                    onDelete(target)
                 }) { Text("Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, count: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(title, style = MaterialTheme.typography.titleSmall)
+        Text(
+            count,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun SearchHitCard(hit: SearchHit, onClick: () -> Unit) {
+    Card {
+        Column(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                hit.title,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (hit.snippet.isNotBlank()) {
+                Text(
+                    hit.snippet,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                hit.siteTitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 
@@ -509,8 +831,12 @@ private fun SiteCard(
     site: SiteInfo,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
-    onResume: () -> Unit
+    onResume: () -> Unit,
+    onRename: () -> Unit,
+    onExport: () -> Unit
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
+
     Card {
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(16.dp),
@@ -521,7 +847,7 @@ private fun SiteCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    site.title,
+                    site.displayTitle,
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -534,7 +860,10 @@ private fun SiteCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    "${site.pageCount} pages · ${site.assetCount} files · ${formatBytes(site.bytes)}",
+                    buildString {
+                        append("${site.pageCount} pages · ${site.assetCount} files · ${formatBytes(site.bytes)}")
+                        if (site.readingMinutes > 0) append(" · ~${site.readingMinutes} min read")
+                    },
                     style = MaterialTheme.typography.labelSmall
                 )
                 if (site.complete) {
@@ -554,8 +883,33 @@ private fun SiteCard(
             if (!site.complete) {
                 TextButton(onClick = onResume) { Text("Resume") }
             }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Default.Delete, contentDescription = "Delete saved copy")
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Website options")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        onClick = {
+                            menuOpen = false
+                            onRename()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Export as ZIP / share") },
+                        onClick = {
+                            menuOpen = false
+                            onExport()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete offline copy") },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        }
+                    )
+                }
             }
         }
     }

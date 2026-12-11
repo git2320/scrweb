@@ -18,8 +18,18 @@ data class SiteInfo(
     val startPageFile: String,
     val lastPageUrl: String,
     val lastPageFile: String,
-    val complete: Boolean = true
+    val complete: Boolean = true,
+    val customTitle: String = "",
+    val wordCount: Int = 0
 ) {
+    /** Title shown in lists; a user-chosen name wins over the scraped title. */
+    val displayTitle: String
+        get() = customTitle.ifBlank { title }
+
+    /** Rough reading time for the whole saved site, at 220 words per minute. */
+    val readingMinutes: Int
+        get() = if (wordCount <= 0) 0 else (wordCount / 220).coerceAtLeast(1)
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("startUrl", startUrl)
@@ -34,6 +44,8 @@ data class SiteInfo(
         put("lastPageUrl", lastPageUrl)
         put("lastPageFile", lastPageFile)
         put("complete", complete)
+        put("customTitle", customTitle)
+        put("wordCount", wordCount)
     }
 
     companion object {
@@ -50,7 +62,9 @@ data class SiteInfo(
             startPageFile = o.optString("startPageFile"),
             lastPageUrl = o.optString("lastPageUrl"),
             lastPageFile = o.optString("lastPageFile"),
-            complete = o.optBoolean("complete", true)
+            complete = o.optBoolean("complete", true),
+            customTitle = o.optString("customTitle"),
+            wordCount = o.optInt("wordCount")
         )
     }
 }

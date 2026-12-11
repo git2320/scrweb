@@ -12,15 +12,20 @@ import com.scrweb.crawl.UrlTools
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.net.URLConnection
 import java.util.Locale
 
 /**
  * Serves saved files from the app's private storage through the secure
  * appassets origin so that relative links, images and styles keep working.
+ *
+ * HTML pages get the current reading theme injected while they are served, so
+ * changing font size or theme never touches the saved files on disk.
  */
 class LocalPathHandler(
     private val root: File,
-    private val siteId: String
+    private val siteId: String,
+    private val styleProvider: () -> String = { "" }
 ) : WebViewAssetLoader.PathHandler {
 
     override fun handle(path: String): WebResourceResponse? {
@@ -45,6 +50,10 @@ class LocalPathHandler(
         if (!file.isFile) return notFound(file.name)
 
         val mime = mimeFor(file.name)
+        if (mime == "text/html") {
+            return serveHtml(file)
+        }
+
         val encoding = if (mime.startsWith("text/") || mime.contains("javascript") ||
             mime.contains("json") || mime.contains("svg")
         ) "utf-8" else null
@@ -52,6 +61,35 @@ class LocalPathHandler(
             WebResourceResponse(mime, encoding, FileInputStream(file))
         } catch (_: Exception) {
             notFound(file.name)
+        }
+    }
+
+    private fun serveHtml(file: File): WebResourceResponse {
+        val bytes = try {
+            file.readBytes()
+        } catch (_: Exception) {
+            return notFound(file.name)
+        }
+        val html = String(bytes, Charsets.UTF_8)
+        val style = styleProvider()
+        val body = if (style.isBlank()) html else injectStyle(html, style)
+        return WebResourceResponse(
+            "text/html",
+            "utf-8",
+            200,
+            "OK",
+            mapOf("Cache-Control" to "no-store"),
+            ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+        )
+    }
+
+    private fun injectStyle(html: String, style: String): String {
+        val tag = "<style id=\"scrweb-reader\">$style</style>"
+        val headEnd = html.indexOf("</head>", ignoreCase = true)
+        return if (headEnd >= 0) {
+            html.substring(0, headEnd) + tag + html.substring(headEnd)
+        } else {
+            tag + html
         }
     }
 
@@ -93,7 +131,10 @@ class LocalPathHandler(
 
     private fun mimeFor(name: String): String {
         val extension = name.substringAfterLast('.', "").lowercase(Locale.US)
-        return mimeTypes[extension] ?: "application/octet-stream"
+        mimeTypes[extension]?.let { return it }
+        return runCatching { URLConnection.guessContentTypeFromName(name) }
+            .getOrNull()
+            ?: "application/octet-stream"
     }
 
     companion object {
@@ -135,7 +176,7 @@ class LocalPathHandler(
  */
 class OfflineWebViewClient(
     private val loader: WebViewAssetLoader,
-    private val onPageFinishedCallback: () -> Unit,
+    private val onPageFinishedCallback: (String) -> Unit,
     private val onExternalUrl: (String) -> Unit
 ) : WebViewClient() {
 
@@ -164,7 +205,7 @@ class OfflineWebViewClient(
     }
 
     override fun onPageFinished(view: WebView, url: String) {
-        onPageFinishedCallback()
+        onPageFinishedCallback(url)
     }
 
     private fun emptyResponse(): WebResourceResponse = WebResourceResponse(

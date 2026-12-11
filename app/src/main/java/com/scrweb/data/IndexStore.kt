@@ -36,6 +36,16 @@ class IndexStore(context: Context) {
         writeLocked(all)
     }
 
+    fun rename(id: String, name: String) = synchronized(LOCK) {
+        val all = readLocked().toMutableList()
+        val index = all.indexOfFirst { it.id == id }
+        if (index >= 0) {
+            all[index] = all[index].copy(customTitle = name.trim())
+            writeLocked(all)
+        }
+        Unit
+    }
+
     fun delete(id: String) = synchronized(LOCK) {
         writeLocked(readLocked().filterNot { it.id == id })
         siteDir(id).deleteRecursively()

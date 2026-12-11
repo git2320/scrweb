@@ -30,11 +30,13 @@ data class CrawlState(
     val maxPages: Int,
     val useSitemap: Boolean,
     val downloadVideos: Boolean,
+    val allowExternalAssets: Boolean,
     val queue: List<QueuedPage>,
     val visited: List<String>,
     val pageCount: Int,
     val assetCount: Int,
     val bytes: Long,
+    val wordCount: Int,
     val startPageFile: String,
     val lastPageUrl: String,
     val lastPageFile: String
@@ -49,11 +51,13 @@ data class CrawlState(
         put("maxPages", maxPages)
         put("useSitemap", useSitemap)
         put("downloadVideos", downloadVideos)
+        put("allowExternalAssets", allowExternalAssets)
         put("queue", JSONArray().apply { queue.forEach { put(it.toJson()) } })
         put("visited", JSONArray(visited))
         put("pageCount", pageCount)
         put("assetCount", assetCount)
         put("bytes", bytes)
+        put("wordCount", wordCount)
         put("startPageFile", startPageFile)
         put("lastPageUrl", lastPageUrl)
         put("lastPageFile", lastPageFile)
@@ -85,11 +89,13 @@ data class CrawlState(
                 maxPages = o.optInt("maxPages", 200).coerceIn(1, 2000),
                 useSitemap = o.optBoolean("useSitemap", true),
                 downloadVideos = o.optBoolean("downloadVideos", false),
+                allowExternalAssets = o.optBoolean("allowExternalAssets", true),
                 queue = queue,
                 visited = visited,
                 pageCount = o.optInt("pageCount"),
                 assetCount = o.optInt("assetCount"),
                 bytes = o.optLong("bytes"),
+                wordCount = o.optInt("wordCount"),
                 startPageFile = o.optString("startPageFile"),
                 lastPageUrl = o.optString("lastPageUrl"),
                 lastPageFile = o.optString("lastPageFile")

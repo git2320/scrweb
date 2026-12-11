@@ -28,6 +28,19 @@ on GitHub Actions.
 - **Pictures only by default:** images and GIFs are always saved; videos and audio
   are skipped unless you turn on “Download videos & audio” in the Settings menu
   (gear icon). The choice is stored with each download, so resumed crawls keep it.
+- **CDN images:** pictures, icons and fonts hosted on other domains (common with
+  WordPress, Shopify and image CDNs) are saved too. Can be switched off in Settings.
+- **Offline full-text search:** every saved article is indexed while downloading.
+  The search box on the home screen finds words inside all saved sites and opens the
+  matching article. Older saved sites are indexed automatically on first search.
+- **Reading controls:** tap **Aa** in the reader to change text size (80–200 %) and
+  choose Original, Light, Sepia or Dark. The reader remembers the last page and
+  scroll position of every site, so you continue where you left off.
+- **Library management:** rename saved sites, sort by recent / A–Z / largest, see
+  page, file and size totals plus an estimated reading time.
+- **Export & share:** any site can be packed into a ZIP with an `index.html` and a
+  `README.txt` from its ⋮ menu and shared to Files, Drive or another device.
+- **Wi-Fi-only downloads:** optionally block new downloads and resumes on mobile data.
 - Material 3 UI, light/dark theme, Android 8.0+ (minSdk 26, targetSdk 35).
 
 ## Install
@@ -61,7 +74,8 @@ Everything is built in GitHub Actions by `.github/workflows/build.yml`:
 
 ## Limits (by design)
 
-- Same host only: pages and assets on other domains are not downloaded.
+- Pages are only followed on the same host. Assets (pictures, CSS, fonts) can come
+  from other domains when “Images from other websites” is on.
 - Videos, audio and pages behind a login are skipped or opened online.
 - Content injected by JavaScript (infinite scroll, tabs) cannot be captured.
 - `robots.txt` is not parsed; the crawler is polite (140 ms between pages) and hard
