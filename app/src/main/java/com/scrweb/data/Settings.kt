@@ -17,4 +17,8 @@ class Settings(context: Context) {
     var sitemap: Boolean
         get() = prefs.getBoolean("sitemap", true)
         set(value) = prefs.edit().putBoolean("sitemap", value).apply()
+
+    var downloadVideos: Boolean
+        get() = prefs.getBoolean("download_videos", false)
+        set(value) = prefs.edit().putBoolean("download_videos", value).apply()
 }

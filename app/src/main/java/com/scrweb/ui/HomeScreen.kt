@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -94,6 +95,8 @@ fun HomeScreen(
     var sitemap by rememberSaveable { mutableStateOf(settings.sitemap) }
     var showOptions by rememberSaveable { mutableStateOf(false) }
     var showHelp by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var downloadVideos by rememberSaveable { mutableStateOf(settings.downloadVideos) }
     var deleteTarget by remember { mutableStateOf<SiteInfo?>(null) }
 
     val notificationPermission = rememberLauncherForActivityResult(
@@ -131,7 +134,12 @@ fun HomeScreen(
 
         onStart(
             fullUrl,
-            CrawlOptions(depth = depth, maxPages = maxPages, useSitemap = sitemap)
+            CrawlOptions(
+                depth = depth,
+                maxPages = maxPages,
+                useSitemap = sitemap,
+                downloadVideos = downloadVideos
+            )
         )
     }
 
@@ -150,6 +158,9 @@ fun HomeScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showSettings = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
                     IconButton(onClick = { showHelp = true }) {
                         Icon(Icons.Default.Info, contentDescription = "How it works")
                     }
@@ -260,7 +271,8 @@ fun HomeScreen(
 
                         Text(
                             "Pages, articles, images, styles and fonts are saved to this phone. " +
-                                "Scripts, trackers and ads are stripped out.",
+                                "Scripts, trackers and ads are stripped out. Videos are skipped " +
+                                "unless you enable them in Settings.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -347,6 +359,51 @@ fun HomeScreen(
         }
     }
 
+    if (showSettings) {
+        AlertDialog(
+            onDismissRequest = { showSettings = false },
+            title = { Text("Settings") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Download videos & audio",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "Off: only pictures, GIFs and page resources are saved. " +
+                                    "On: videos and audio are downloaded too.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = downloadVideos,
+                            onCheckedChange = {
+                                downloadVideos = it
+                                settings.downloadVideos = it
+                            }
+                        )
+                    }
+                    HorizontalDivider()
+                    Text(
+                        "Applies to new downloads. A paused download keeps the media " +
+                            "setting it started with.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSettings = false }) { Text("Done") }
+            }
+        )
+    }
+
     if (showHelp) {
         AlertDialog(
             onDismissRequest = { showHelp = false },
@@ -363,6 +420,7 @@ fun HomeScreen(
                     Text("• Scripts, iframes, trackers and common ad containers are removed.")
                     Text("• Sitemap reading finds articles that are not linked from the home page.")
                     Text("• Pages and pictures download in parallel; pause any time and tap Resume on the site card to continue later.")
+                    Text("• Pictures and GIFs are always saved. Videos and audio are off by default — enable them in Settings.")
                     Text("• Pages that point to another website are opened in your browser instead.")
                     Text(
                         "Limits: videos and content that only appears after tapping or logging in " +

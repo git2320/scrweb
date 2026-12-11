@@ -29,6 +29,7 @@ data class CrawlState(
     val depth: Int,
     val maxPages: Int,
     val useSitemap: Boolean,
+    val downloadVideos: Boolean,
     val queue: List<QueuedPage>,
     val visited: List<String>,
     val pageCount: Int,
@@ -47,6 +48,7 @@ data class CrawlState(
         put("depth", depth)
         put("maxPages", maxPages)
         put("useSitemap", useSitemap)
+        put("downloadVideos", downloadVideos)
         put("queue", JSONArray().apply { queue.forEach { put(it.toJson()) } })
         put("visited", JSONArray(visited))
         put("pageCount", pageCount)
@@ -82,6 +84,7 @@ data class CrawlState(
                 depth = o.optInt("depth", 2).coerceIn(1, 4),
                 maxPages = o.optInt("maxPages", 200).coerceIn(1, 2000),
                 useSitemap = o.optBoolean("useSitemap", true),
+                downloadVideos = o.optBoolean("downloadVideos", false),
                 queue = queue,
                 visited = visited,
                 pageCount = o.optInt("pageCount"),

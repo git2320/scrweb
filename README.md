@@ -25,6 +25,9 @@ on GitHub Actions.
 - **Pause and resume:** the crawl queue, visited pages and counters are saved after
   every page. Cancelling, or even killing the app, leaves a “Paused” site; tap
   **Resume** (or paste the same URL again) to continue without re-downloading.
+- **Pictures only by default:** images and GIFs are always saved; videos and audio
+  are skipped unless you turn on “Download videos & audio” in the Settings menu
+  (gear icon). The choice is stored with each download, so resumed crawls keep it.
 - Material 3 UI, light/dark theme, Android 8.0+ (minSdk 26, targetSdk 35).
 
 ## Install

@@ -27,7 +27,8 @@ data class CrawlOptions(
     val depth: Int = 2,
     val maxPages: Int = 200,
     val useSitemap: Boolean = true,
-    val maxAssetBytes: Int = 20 * 1024 * 1024
+    val maxAssetBytes: Int = 20 * 1024 * 1024,
+    val downloadVideos: Boolean = false
 )
 
 data class CrawlProgress(
@@ -82,7 +83,13 @@ class Crawler(
     private var completed = false
     private var dropped = false
 
-    private val assetStore = AssetStore(http, dir, siteId, initialOptions.maxAssetBytes) { size ->
+    private val assetStore = AssetStore(
+        http,
+        dir,
+        siteId,
+        initialOptions.maxAssetBytes,
+        initialOptions.downloadVideos
+    ) { size ->
         synchronized(lock) {
             assetCount++
             totalBytes += size
@@ -131,7 +138,12 @@ class Crawler(
         if (state.startUrl.isBlank()) {
             throw IllegalStateException("This download has no saved state to resume.")
         }
-        options = CrawlOptions(state.depth, state.maxPages, state.useSitemap)
+        options = CrawlOptions(
+            depth = state.depth,
+            maxPages = state.maxPages,
+            useSitemap = state.useSitemap,
+            downloadVideos = state.downloadVideos
+        )
         startUrl = state.startUrl
         host = state.host
         siteTitle = state.title
@@ -304,14 +316,19 @@ class Crawler(
             candidates.add(norm)
         }
 
-        val assetSelector =
+        val imageSelector =
             "img[src], picture source[src], video[poster], input[type=image][src], " +
-                "link[rel~=(?i)icon][href], link[rel=apple-touch-icon][href], " +
-                "audio[src], video[src]"
+                "link[rel~=(?i)icon][href], link[rel=apple-touch-icon][href]"
+        val mediaSelector = "video[src], audio[src], video source[src], audio source[src]"
 
         doc.select("link[rel~=(?i)stylesheet][href]").forEach { add(it.attr("href")) }
-        doc.select(assetSelector).forEach { element ->
+        doc.select(imageSelector).forEach { element ->
             add(element.attr(attributeFor(element)))
+        }
+        if (options.downloadVideos) {
+            doc.select(mediaSelector).forEach { element ->
+                add(element.attr(attributeFor(element)))
+            }
         }
         doc.select("img[srcset], picture source[srcset]").forEach { element ->
             srcsetUrls(element.attr("srcset")).forEach { add(it) }
@@ -342,10 +359,17 @@ class Crawler(
             val local = resolver(link.attr("href")) ?: return@forEach
             link.attr("href", local)
         }
-        doc.select(assetSelector).forEach { element ->
+        doc.select(imageSelector).forEach { element ->
             val attribute = attributeFor(element)
             val local = resolver(element.attr(attribute)) ?: return@forEach
             element.attr(attribute, local)
+        }
+        if (options.downloadVideos) {
+            doc.select(mediaSelector).forEach { element ->
+                val attribute = attributeFor(element)
+                val local = resolver(element.attr(attribute)) ?: return@forEach
+                element.attr(attribute, local)
+            }
         }
         doc.select("img[srcset], picture source[srcset]").forEach { element ->
             PageProcessor.rewriteSrcset(element, "srcset") { raw -> resolver(raw) }
@@ -418,6 +442,7 @@ class Crawler(
                     depth = options.depth,
                     maxPages = options.maxPages,
                     useSitemap = options.useSitemap,
+                    downloadVideos = options.downloadVideos,
                     queue = pending,
                     visited = stillVisited,
                     pageCount = pageCount,
@@ -471,6 +496,7 @@ private class AssetStore(
     private val dir: File,
     private val siteId: String,
     private val maxBytes: Int,
+    private val downloadVideos: Boolean,
     private val onSaved: (Long) -> Unit
 ) {
     private val saved = ConcurrentHashMap<String, String>()
@@ -481,8 +507,17 @@ private class AssetStore(
         val norm = UrlTools.normalize(url) ?: return null
         saved[norm]?.let { return it }
         if (failed.contains(norm)) return null
+        if (!downloadVideos && isMediaUrl(norm)) {
+            failed.add(norm)
+            return null
+        }
 
         val fetched = limit.withPermit { http.get(norm, maxBytes) } ?: run {
+            failed.add(norm)
+            return null
+        }
+
+        if (!downloadVideos && (fetched.mime.startsWith("video/") || fetched.mime.startsWith("audio/"))) {
             failed.add(norm)
             return null
         }
@@ -521,5 +556,17 @@ private class AssetStore(
             failed.add(norm)
             null
         }
+    }
+
+    private fun isMediaUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return mediaExtensions.any { path.endsWith(it) }
+    }
+
+    private companion object {
+        val mediaExtensions = listOf(
+            ".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv",
+            ".mp3", ".m4a", ".ogg", ".oga", ".wav", ".flac", ".aac", ".opus"
+        )
     }
 }
