@@ -27,7 +27,7 @@ data class Fetched(
 }
 
 class Http(
-    private val userAgent: String = DEFAULT_USER_AGENT
+    private val userAgent: String = USER_AGENT
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -83,8 +83,9 @@ class Http(
 
     companion object {
         const val DEFAULT_MAX_BYTES = 12 * 1024 * 1024
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36 Scrweb/1.0"
     }
 }
+
+const val USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36 Scrweb/1.0"
