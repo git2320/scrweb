@@ -13,7 +13,6 @@ class IndexStore(context: Context) {
     private val root = File(context.filesDir, "scrweb")
     private val sitesDir = File(root, "sites")
     private val indexFile = File(root, "index.json")
-    private val lock = Any()
 
     init {
         root.mkdirs()
@@ -22,22 +21,22 @@ class IndexStore(context: Context) {
 
     fun siteDir(id: String): File = File(sitesDir, id)
 
-    fun list(): List<SiteInfo> = synchronized(lock) {
+    fun list(): List<SiteInfo> = synchronized(LOCK) {
         readLocked().sortedByDescending { it.updatedAt }
     }
 
-    fun get(id: String): SiteInfo? = synchronized(lock) {
+    fun get(id: String): SiteInfo? = synchronized(LOCK) {
         readLocked().firstOrNull { it.id == id }
     }
 
-    fun upsert(site: SiteInfo) = synchronized(lock) {
+    fun upsert(site: SiteInfo) = synchronized(LOCK) {
         val all = readLocked().toMutableList()
         val index = all.indexOfFirst { it.id == site.id }
         if (index >= 0) all[index] = site else all.add(site)
         writeLocked(all)
     }
 
-    fun delete(id: String) = synchronized(lock) {
+    fun delete(id: String) = synchronized(LOCK) {
         writeLocked(readLocked().filterNot { it.id == id })
         siteDir(id).deleteRecursively()
         Unit
@@ -71,5 +70,9 @@ class IndexStore(context: Context) {
         } catch (_: Exception) {
             // Keep the previous index rather than crashing.
         }
+    }
+
+    private companion object {
+        val LOCK = Any()
     }
 }

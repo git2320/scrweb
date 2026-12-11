@@ -118,7 +118,9 @@ fun ReaderScreen(
         }
     }
 
-    BackHandler(enabled = hasHistory) { webView.goBack() }
+    BackHandler {
+        if (webView.canGoBack()) webView.goBack() else onBack()
+    }
 
     Scaffold(
         topBar = {
