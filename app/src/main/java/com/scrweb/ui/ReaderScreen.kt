@@ -244,7 +244,15 @@ fun ReaderScreen(
                                 text = { Text("Open original online") },
                                 onClick = {
                                     menuOpen = false
-                                    openExternal(context, site.startUrl)
+                                    val file = currentFile
+                                    scope.launch {
+                                        val url = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                SearchStore(siteDir).urlForFile(file)
+                                            }.getOrNull()
+                                        } ?: site.startUrl
+                                        openExternal(context, url)
+                                    }
                                 }
                             )
                             DropdownMenuItem(

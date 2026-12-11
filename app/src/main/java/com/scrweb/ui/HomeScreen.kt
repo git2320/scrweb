@@ -149,10 +149,15 @@ fun HomeScreen(
 
     fun onUnmeteredNetwork(): Boolean {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
-        val network = manager.activeNetwork ?: return false
-        val capabilities = manager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        // Look at every connection, not only the active one: with a VPN running the
+        // active network reports TRANSPORT_VPN, but Wi-Fi is still underneath it.
+        @Suppress("DEPRECATION")
+        return manager.allNetworks.any { network ->
+            val capabilities = manager.getNetworkCapabilities(network) ?: return@any false
+            val unmetered = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            unmetered && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
     }
 
     fun mayDownload(): Boolean {
