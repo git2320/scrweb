@@ -73,7 +73,7 @@ fun ReaderScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember { IndexStore(context) }
-    val settings = remember { Settings(context) }
+    val appSettings = remember { Settings(context) }
     val siteDir = remember(site.id) { store.siteDir(site.id) }
 
     var pageTitle by remember(site.id) { mutableStateOf(site.displayTitle) }
@@ -81,14 +81,14 @@ fun ReaderScreen(
     var menuOpen by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showAppearance by remember { mutableStateOf(false) }
-    var readerScale by remember { mutableIntStateOf(settings.readerScale) }
-    var readerTheme by remember { mutableStateOf(settings.readerTheme) }
+    var readerScale by remember { mutableIntStateOf(appSettings.readerScale) }
+    var readerTheme by remember { mutableStateOf(appSettings.readerTheme) }
 
     val resumeScroll = initialFile.isNullOrBlank()
     val startFile = remember(site.id, initialFile) {
         val candidates = listOfNotNull(
             initialFile,
-            settings.lastPage(site.id),
+            appSettings.lastPage(site.id),
             site.startPageFile,
             site.lastPageFile
         )
@@ -108,7 +108,7 @@ fun ReaderScreen(
         if (view != null && file.isNotBlank()) {
             val y = view.scrollY.coerceAtLeast(0)
             scrollPositions[file] = y
-            settings.saveReadingPosition(site.id, file, y)
+            appSettings.saveReadingPosition(site.id, file, y)
         }
     }
 
@@ -116,7 +116,7 @@ fun ReaderScreen(
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler(
                 "/site/${site.id}/",
-                LocalPathHandler(siteDir, site.id) { settings.readerTheme }
+                LocalPathHandler(siteDir, site.id) { appSettings.readerTheme }
             )
             .build()
         WebView(context).apply {
@@ -137,7 +137,7 @@ fun ReaderScreen(
             settings.textZoom = readerScale
             setBackgroundColor(android.graphics.Color.WHITE)
             setOnScrollChangeListener { view, _, scrollY, _, _ ->
-                val file = view.url?.substringAfterLast('/')
+                val file = url?.substringAfterLast('/')
                 if (!file.isNullOrBlank()) scrollPositions[file] = scrollY.coerceAtLeast(0)
             }
             runCatching { WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false) }
@@ -151,7 +151,7 @@ fun ReaderScreen(
                     if (restoredFor != url) {
                         restoredFor = url
                         val saved = scrollPositions[file]
-                            ?: if (resumeScroll && file == startFile) settings.lastScroll(site.id) else 0
+                            ?: if (resumeScroll && file == startFile) appSettings.lastScroll(site.id) else 0
                         postDelayed({
                             scrollTo(0, saved)
                             savePosition(this, file)
@@ -191,7 +191,7 @@ fun ReaderScreen(
         savePosition(webView, currentFile)
         restoredFor = ""
         readerTheme = theme
-        settings.readerTheme = theme
+        appSettings.readerTheme = theme
         webView.reload()
     }
 
@@ -322,7 +322,7 @@ fun ReaderScreen(
                         onValueChange = { value ->
                             val rounded = (value / 5f).toInt() * 5
                             readerScale = rounded
-                            settings.readerScale = rounded
+                            appSettings.readerScale = rounded
                             webView.settings.textZoom = rounded
                         },
                         valueRange = 80f..200f,
