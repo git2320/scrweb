@@ -20,6 +20,11 @@ on GitHub Actions.
   custom path handler, so relative links and images keep working.
 - Foreground service with notification progress, cancel button and partial-save
   recovery. Multiple saved sites, sizes and page counts are listed on the home screen.
+- **Parallel downloading:** three page workers at a time, with up to six image/style
+  downloads in flight, bounded so the phone stays responsive.
+- **Pause and resume:** the crawl queue, visited pages and counters are saved after
+  every page. Cancelling, or even killing the app, leaves a “Paused” site; tap
+  **Resume** (or paste the same URL again) to continue without re-downloading.
 - Material 3 UI, light/dark theme, Android 8.0+ (minSdk 26, targetSdk 35).
 
 ## Install

@@ -36,19 +36,29 @@ class CrawlService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
-            job?.cancel()
-            CrawlManager.update { it.copy(running = false, error = "Download cancelled") }
-            finish()
+            val running = job
+            if (running == null) {
+                CrawlManager.update {
+                    it.copy(running = false, error = "Download paused — resume it from the saved list.")
+                }
+                finish()
+            } else {
+                // Let the crawl write its resume state, then the job's finally stops the service.
+                running.cancel()
+            }
             return START_NOT_STICKY
         }
 
-        val url = intent?.getStringExtra(EXTRA_URL) ?: return START_NOT_STICKY
+        val request = intent ?: return START_NOT_STICKY
+        val resumeId = request.getStringExtra(EXTRA_RESUME_ID)
+        val url = request.getStringExtra(EXTRA_URL)
+        if (resumeId == null && url == null) return START_NOT_STICKY
         if (CrawlManager.state.value.running) return START_NOT_STICKY
 
         val options = CrawlOptions(
-            depth = intent.getIntExtra(EXTRA_DEPTH, 2),
-            maxPages = intent.getIntExtra(EXTRA_MAX_PAGES, 200),
-            useSitemap = intent.getBooleanExtra(EXTRA_SITEMAP, true)
+            depth = request.getIntExtra(EXTRA_DEPTH, 2),
+            maxPages = request.getIntExtra(EXTRA_MAX_PAGES, 200),
+            useSitemap = request.getBooleanExtra(EXTRA_SITEMAP, true)
         )
 
         createChannel()
@@ -85,23 +95,29 @@ class CrawlService : Service() {
         }
 
         val appContext = applicationContext
+        val indexStore = IndexStore(appContext)
+        val existingTitle = resumeId?.let { indexStore.get(it)?.title }.orEmpty()
+        CrawlManager.update { it.copy(title = existingTitle, siteId = resumeId) }
+
         job = scope.launch {
             try {
                 val crawler = Crawler(
-                    index = IndexStore(appContext),
-                    options = options
-                ) { progress ->
-                    CrawlManager.update {
-                        it.copy(
-                            done = progress.done,
-                            total = progress.total,
-                            assets = progress.assets,
-                            bytes = progress.bytes,
-                            currentUrl = progress.currentUrl
-                        )
-                    }
-                    maybeNotify(progress)
-                }
+                    index = indexStore,
+                    initialOptions = options,
+                    onProgress = { progress ->
+                        CrawlManager.update {
+                            it.copy(
+                                done = progress.done,
+                                total = progress.total,
+                                assets = progress.assets,
+                                bytes = progress.bytes,
+                                currentUrl = progress.currentUrl
+                            )
+                        }
+                        maybeNotify(progress)
+                    },
+                    resumingSiteId = resumeId
+                )
                 val site = crawler.crawl(url)
                 CrawlManager.update {
                     it.copy(
@@ -118,7 +134,9 @@ class CrawlService : Service() {
                 }
                 notifyFinished(site.title, site.pageCount)
             } catch (e: CancellationException) {
-                CrawlManager.update { it.copy(running = false, error = "Download cancelled") }
+                CrawlManager.update {
+                    it.copy(running = false, error = "Download paused — resume it from the saved list.")
+                }
                 throw e
             } catch (e: Exception) {
                 CrawlManager.update {
@@ -230,6 +248,7 @@ class CrawlService : Service() {
         private const val EXTRA_DEPTH = "depth"
         private const val EXTRA_MAX_PAGES = "max_pages"
         private const val EXTRA_SITEMAP = "sitemap"
+        private const val EXTRA_RESUME_ID = "resume_site_id"
 
         fun start(context: Context, url: String, options: CrawlOptions) {
             val intent = Intent(context, CrawlService::class.java)
@@ -237,6 +256,12 @@ class CrawlService : Service() {
                 .putExtra(EXTRA_DEPTH, options.depth)
                 .putExtra(EXTRA_MAX_PAGES, options.maxPages)
                 .putExtra(EXTRA_SITEMAP, options.useSitemap)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun resume(context: Context, siteId: String) {
+            val intent = Intent(context, CrawlService::class.java)
+                .putExtra(EXTRA_RESUME_ID, siteId)
             ContextCompat.startForegroundService(context, intent)
         }
 

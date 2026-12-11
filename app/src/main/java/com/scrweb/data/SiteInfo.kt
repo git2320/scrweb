@@ -17,7 +17,8 @@ data class SiteInfo(
     val bytes: Long,
     val startPageFile: String,
     val lastPageUrl: String,
-    val lastPageFile: String
+    val lastPageFile: String,
+    val complete: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -32,6 +33,7 @@ data class SiteInfo(
         put("startPageFile", startPageFile)
         put("lastPageUrl", lastPageUrl)
         put("lastPageFile", lastPageFile)
+        put("complete", complete)
     }
 
     companion object {
@@ -47,7 +49,8 @@ data class SiteInfo(
             bytes = o.optLong("bytes"),
             startPageFile = o.optString("startPageFile"),
             lastPageUrl = o.optString("lastPageUrl"),
-            lastPageFile = o.optString("lastPageFile")
+            lastPageFile = o.optString("lastPageFile"),
+            complete = o.optBoolean("complete", true)
         )
     }
 }

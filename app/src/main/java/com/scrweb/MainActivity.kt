@@ -67,6 +67,7 @@ private fun ScrwebApp() {
     LaunchedEffect(crawl.error) {
         val error = crawl.error
         if (error != null) {
+            sites = store.list()
             snackbarHost.showSnackbar(error)
             CrawlManager.clearError()
         }
@@ -95,6 +96,7 @@ private fun ScrwebApp() {
                 store.delete(site.id)
                 sites = store.list()
             },
+            onResume = { site -> CrawlService.resume(context, site.id) },
             onStart = { url, options -> CrawlService.start(context, url, options) },
             onCancel = { CrawlService.cancel(context) },
             onDismissError = { CrawlManager.clearError() }

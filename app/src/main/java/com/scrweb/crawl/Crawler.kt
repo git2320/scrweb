@@ -5,8 +5,14 @@ import com.scrweb.data.SiteInfo
 import com.scrweb.net.Http
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.nodes.Document
@@ -14,6 +20,7 @@ import org.jsoup.nodes.Element
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 
 data class CrawlOptions(
@@ -31,23 +38,37 @@ data class CrawlProgress(
     val currentUrl: String
 )
 
+private const val PAGE_WORKERS = 3
+private const val ASSET_CONCURRENCY = 6
+private const val PAGE_DELAY_MS = 120L
+
 /**
- * Breadth-first offline mirror. It fetches pages on the same host, saves a
- * cleaned copy of each HTML page plus every same-host image/style/font it
- * references, and rewrites links so the whole snapshot browses offline.
+ * Parallel, resumable offline mirror.
+ *
+ * A small pool of workers fetches pages concurrently, and every page's assets
+ * (pictures, stylesheets, fonts) are fetched in parallel too. The queue, the
+ * set of finished URLs and all counters are written to [CrawlStateStore] after
+ * each page, so a cancelled or killed crawl can be resumed later.
  */
 class Crawler(
     private val index: IndexStore,
-    private val options: CrawlOptions,
-    private val onProgress: (CrawlProgress) -> Unit
+    initialOptions: CrawlOptions,
+    private val onProgress: (CrawlProgress) -> Unit,
+    private val resumingSiteId: String? = null
 ) {
-    private val http = Http()
-    private val siteId = UUID.randomUUID().toString().replace("-", "").take(12)
+    private var options: CrawlOptions = initialOptions
+    private val siteId: String = resumingSiteId
+        ?: UUID.randomUUID().toString().replace("-", "").take(12)
     private val dir = index.siteDir(siteId).also { it.mkdirs() }
+    private val stateStore = CrawlStateStore(dir)
+    private val http = Http()
+    private var createdAt = System.currentTimeMillis()
 
+    private val lock = Any()
+    private val queue = ArrayDeque<QueuedPage>()
     private val visited = LinkedHashSet<String>()
     private val enqueued = LinkedHashSet<String>()
-    private val queue = ArrayDeque<Pair<String, Int>>()
+    private val inFlight = LinkedHashMap<String, Int>()
 
     private var pageCount = 0
     private var assetCount = 0
@@ -58,95 +79,149 @@ class Crawler(
     private var startPageFile = ""
     private var lastPageUrl = ""
     private var lastPageFile = ""
-    private val createdAt = System.currentTimeMillis()
+    private var completed = false
+    private var dropped = false
 
-    private val assetStore = AssetStore(http, dir, siteId, options.maxAssetBytes) { size ->
-        assetCount++
-        totalBytes += size
+    private val assetStore = AssetStore(http, dir, siteId, initialOptions.maxAssetBytes) { size ->
+        synchronized(lock) {
+            assetCount++
+            totalBytes += size
+        }
     }
 
-    suspend fun crawl(rawUrl: String): SiteInfo = withContext(Dispatchers.IO) {
-        val start = UrlTools.normalize(rawUrl)
-            ?: throw IllegalArgumentException("That doesn't look like a web address.")
-        host = UrlTools.hostOf(start)
-            ?: throw IllegalArgumentException("Could not read the host name.")
-        startUrl = start
-        enqueue(start, 0)
-        if (options.useSitemap) loadSitemap(start)
+    suspend fun crawl(rawUrl: String?): SiteInfo = withContext(Dispatchers.IO) {
+        if (resumingSiteId != null) {
+            restore()
+        } else {
+            val start = UrlTools.normalize(rawUrl.orEmpty())
+                ?: throw IllegalArgumentException("That doesn't look like a web address.")
+            host = UrlTools.hostOf(start)
+                ?: throw IllegalArgumentException("Could not read the host name.")
+            startUrl = start
+            enqueue(start, 0)
+            if (options.useSitemap) loadSitemap(start)
+        }
 
-        while (queue.isNotEmpty() && pageCount < options.maxPages) {
+        try {
+            val workers = minOf(PAGE_WORKERS, options.maxPages).coerceAtLeast(1)
+            coroutineScope {
+                repeat(workers) { launch { pageWorker() } }
+            }
+
+            if (pageCount == 0 && queue.isEmpty()) {
+                dropped = true
+                index.delete(siteId)
+                dir.deleteRecursively()
+                throw IllegalStateException(
+                    "Nothing could be downloaded. Check the address and your connection."
+                )
+            }
+
+            val site = finalize()
+            report("")
+            site
+        } finally {
+            if (!completed && !dropped) persist(false)
+        }
+    }
+
+    private fun restore() {
+        val state = stateStore.load()
+            ?: throw IllegalStateException("This download has no saved state to resume.")
+        if (state.startUrl.isBlank()) {
+            throw IllegalStateException("This download has no saved state to resume.")
+        }
+        options = CrawlOptions(state.depth, state.maxPages, state.useSitemap)
+        startUrl = state.startUrl
+        host = state.host
+        siteTitle = state.title
+        createdAt = state.createdAt
+        pageCount = state.pageCount
+        assetCount = state.assetCount
+        totalBytes = state.bytes
+        startPageFile = state.startPageFile
+        lastPageUrl = state.lastPageUrl
+        lastPageFile = state.lastPageFile
+
+        synchronized(lock) {
+            state.visited.forEach { visited.add(it) }
+            state.queue.forEach { page ->
+                if (!visited.contains(page.url) && !enqueued.contains(page.url)) {
+                    enqueued.add(page.url)
+                    queue.addLast(page)
+                }
+            }
+        }
+    }
+
+    private suspend fun pageWorker() {
+        while (true) {
             coroutineContext.ensureActive()
-            val (url, depth) = queue.removeFirst()
-            if (!visited.add(url)) continue
-            report(url)
+            val task = takeNext() ?: break
+            report(task.url)
+            var saved = false
+            var fileName: String? = null
             try {
-                processPage(url, depth)
+                fileName = processPage(task.url, task.depth)
+                saved = fileName != null
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // A single broken page should not abort the whole site.
             }
-            index.upsert(snapshot())
-            delay(140)
+            finishTask(task.url, saved, fileName)
+            persist(false)
+            delay(PAGE_DELAY_MS)
         }
-
-        if (pageCount == 0) {
-            index.delete(siteId)
-            throw IllegalStateException("Nothing could be downloaded. Check the address and your connection.")
-        }
-
-        val site = snapshot().copy(
-            updatedAt = System.currentTimeMillis(),
-            lastPageUrl = lastPageUrl.ifBlank { start },
-            lastPageFile = lastPageFile.ifBlank { startPageFile }
-        )
-        index.upsert(site)
-        report("")
-        site
     }
 
-    private fun report(currentUrl: String) {
-        onProgress(
-            CrawlProgress(
-                done = pageCount,
-                total = pageCount + queue.size,
-                assets = assetCount,
-                bytes = totalBytes,
-                currentUrl = currentUrl
-            )
-        )
+    private fun takeNext(): QueuedPage? = synchronized(lock) {
+        if (pageCount + inFlight.size >= options.maxPages) return null
+        if (queue.isEmpty()) return null
+        val next = queue.removeFirst()
+        enqueued.remove(next.url)
+        inFlight[next.url] = next.depth
+        next
     }
 
-    private fun snapshot(): SiteInfo = SiteInfo(
-        id = siteId,
-        startUrl = startUrl,
-        title = siteTitle.ifBlank { host },
-        host = host,
-        createdAt = createdAt,
-        updatedAt = System.currentTimeMillis(),
-        pageCount = pageCount,
-        assetCount = assetCount,
-        bytes = totalBytes,
-        startPageFile = startPageFile,
-        lastPageUrl = lastPageUrl.ifBlank { startUrl },
-        lastPageFile = lastPageFile.ifBlank { startPageFile }
-    )
+    private fun finishTask(url: String, saved: Boolean, fileName: String?) = synchronized(lock) {
+        inFlight.remove(url)
+        if (saved) {
+            visited.add(url)
+            pageCount++
+            lastPageUrl = url
+            if (fileName != null) {
+                lastPageFile = fileName
+                if (url == startUrl) startPageFile = fileName
+            }
+        }
+    }
 
     private fun enqueue(url: String, depth: Int): Boolean {
         if (depth > options.depth) return false
         val norm = UrlTools.normalize(url) ?: return false
         if (!UrlTools.isPageUrl(norm) || !UrlTools.sameSite(norm, startUrl)) return false
-        if (visited.contains(norm) || enqueued.contains(norm)) return true
-        if (visited.size + queue.size >= options.maxPages * 3) return false
-        enqueued.add(norm)
-        queue.addLast(norm to depth)
-        return true
+        synchronized(lock) {
+            if (visited.contains(norm) || enqueued.contains(norm) || inFlight.containsKey(norm)) {
+                return true
+            }
+            if (visited.size + queue.size + inFlight.size >= options.maxPages * 3) {
+                return false
+            }
+            enqueued.add(norm)
+            queue.addLast(QueuedPage(norm, depth))
+            return true
+        }
     }
 
     private suspend fun loadSitemap(start: String) {
         val parsed = start.toHttpUrlOrNull() ?: return
         val origin = "${parsed.scheme}://${parsed.host}"
-        val candidates = listOf("$origin/sitemap.xml", "$origin/sitemap_index.xml", "$origin/wp-sitemap.xml")
+        val candidates = listOf(
+            "$origin/sitemap.xml",
+            "$origin/sitemap_index.xml",
+            "$origin/wp-sitemap.xml"
+        )
         val locRegex = Regex("""<loc>\s*([^<\s]+)\s*</loc>""", RegexOption.IGNORE_CASE)
 
         for (candidate in candidates) {
@@ -170,22 +245,28 @@ class Crawler(
         }
     }
 
-    private suspend fun processPage(url: String, depth: Int) {
-        val fetched = http.get(url) ?: return
-        if (!fetched.isHtml) return
+    private suspend fun processPage(url: String, depth: Int): String? {
+        val fetched = http.get(url) ?: return null
+        if (!fetched.isHtml) return null
 
         val doc = PageProcessor.parse(fetched.bytes, fetched.contentType, fetched.url)
         PageProcessor.prepare(doc)
 
-        if (siteTitle.isBlank()) siteTitle = pageTitle(doc, url)
+        if (siteTitle.isBlank()) {
+            val title = pageTitle(doc, url)
+            synchronized(lock) {
+                if (siteTitle.isBlank()) siteTitle = title
+            }
+        }
 
-        val localPageLinks = LinkedHashSet<String>()
         if (depth < options.depth) {
             doc.select("a[href], area[href]").forEach { element ->
                 val absolute = absoluteUrl(element, "href", fetched.url) ?: return@forEach
                 val norm = UrlTools.normalize(absolute) ?: return@forEach
-                if (!UrlTools.isPageUrl(norm) || !UrlTools.sameSite(norm, startUrl)) return@forEach
-                if (enqueue(norm, depth + 1)) localPageLinks.add(norm)
+                if (!UrlTools.isPageUrl(norm) || !UrlTools.sameSite(norm, startUrl)) {
+                    return@forEach
+                }
+                enqueue(norm, depth + 1)
             }
         }
 
@@ -194,89 +275,107 @@ class Crawler(
         doc.select("a[href], area[href]").forEach { element ->
             val absolute = absoluteUrl(element, "href", fetched.url) ?: return@forEach
             val norm = UrlTools.normalize(absolute) ?: return@forEach
-            if (norm in localPageLinks || visited.contains(norm) || enqueued.contains(norm)) {
+            val local = synchronized(lock) {
+                visited.contains(norm) || enqueued.contains(norm) || inFlight.containsKey(norm)
+            }
+            if (local) {
                 element.attr("href", UrlTools.pageLocalUrl(siteId, norm))
-                element.removeAttr("target")
-                element.removeAttr("download")
             } else {
                 element.attr("href", absolute)
-                element.removeAttr("target")
             }
+            element.removeAttr("target")
+            element.removeAttr("download")
         }
 
         val fileName = UrlTools.pageFileName(url)
         val outFile = File(dir, fileName)
         outFile.writeText(doc.outerHtml(), Charsets.UTF_8)
-        totalBytes += outFile.length()
-        pageCount++
-        if (startPageFile.isBlank()) startPageFile = fileName
-        lastPageUrl = url
-        lastPageFile = fileName
-        report(url)
+        synchronized(lock) { totalBytes += outFile.length() }
+        return fileName
     }
+
+    private suspend fun processAssets(doc: Document, pageUrl: String) {
+        val candidates = LinkedHashSet<String>()
+
+        fun add(raw: String) {
+            val absolute = UrlTools.resolve(pageUrl, raw) ?: return
+            val norm = UrlTools.normalize(absolute) ?: return
+            if (!UrlTools.sameSite(norm, pageUrl) || UrlTools.isBlocked(norm)) return
+            candidates.add(norm)
+        }
+
+        val assetSelector =
+            "img[src], picture source[src], video[poster], input[type=image][src], " +
+                "link[rel~=(?i)icon][href], link[rel=apple-touch-icon][href], " +
+                "audio[src], video[src]"
+
+        doc.select("link[rel~=(?i)stylesheet][href]").forEach { add(it.attr("href")) }
+        doc.select(assetSelector).forEach { element ->
+            add(element.attr(attributeFor(element)))
+        }
+        doc.select("img[srcset], picture source[srcset]").forEach { element ->
+            srcsetUrls(element.attr("srcset")).forEach { add(it) }
+        }
+        doc.select("[style*=url]").forEach { element ->
+            cssUrls(element.attr("style")).forEach { add(it) }
+        }
+
+        if (candidates.isEmpty()) return
+
+        val resolved = ConcurrentHashMap<String, String>()
+        coroutineScope {
+            candidates.map { normalized ->
+                async {
+                    val fileName = assetStore.save(normalized) ?: return@async
+                    resolved[normalized] = UrlTools.assetLocalUrl(siteId, fileName)
+                }
+            }.awaitAll()
+        }
+
+        val resolver: (String) -> String? = resolver@ { raw ->
+            val absolute = UrlTools.resolve(pageUrl, raw) ?: return@resolver null
+            val norm = UrlTools.normalize(absolute) ?: return@resolver null
+            resolved[norm]
+        }
+
+        doc.select("link[rel~=(?i)stylesheet][href]").forEach { link ->
+            val local = resolver(link.attr("href")) ?: return@forEach
+            link.attr("href", local)
+        }
+        doc.select(assetSelector).forEach { element ->
+            val attribute = attributeFor(element)
+            val local = resolver(element.attr(attribute)) ?: return@forEach
+            element.attr(attribute, local)
+        }
+        doc.select("img[srcset], picture source[srcset]").forEach { element ->
+            PageProcessor.rewriteSrcset(element, "srcset") { raw -> resolver(raw) }
+        }
+        doc.select("[style*=url]").forEach { element ->
+            val style = element.attr("style")
+            val rewritten = PageProcessor.rewriteCssUrls(style) { raw -> resolver(raw) }
+            if (rewritten != style) element.attr("style", rewritten)
+        }
+    }
+
+    private fun attributeFor(element: Element): String = when {
+        element.hasAttr("poster") -> "poster"
+        element.tagName() == "link" -> "href"
+        else -> "src"
+    }
+
+    private fun srcsetUrls(raw: String): List<String> = raw.split(",").mapNotNull { part ->
+        val trimmed = part.trim()
+        if (trimmed.isEmpty()) null else trimmed.substringBefore(' ')
+    }
+
+    private fun cssUrls(css: String): List<String> =
+        cssUrlRegex.findAll(css).map { it.groupValues[2].trim() }.toList()
 
     private fun absoluteUrl(element: Element, attribute: String, baseUrl: String): String? {
         val raw = element.attr(attribute).trim()
         if (raw.isEmpty()) return null
         val absolute = element.absUrl(attribute)
         return if (absolute.isNotBlank()) absolute else UrlTools.resolve(baseUrl, raw)
-    }
-
-    private suspend fun processAssets(doc: Document, pageUrl: String) {
-        val resolved = HashMap<String, String>()
-
-        val localFor: suspend (String) -> String? = { raw ->
-            val absolute = UrlTools.resolve(pageUrl, raw)
-            val norm = absolute?.let { UrlTools.normalize(it) }
-            when {
-                norm == null -> null
-                !UrlTools.sameSite(norm, pageUrl) -> null
-                UrlTools.isBlocked(norm) -> null
-                else -> {
-                    val cached = resolved[norm]
-                    if (cached != null) {
-                        cached
-                    } else {
-                        val saved = assetStore.save(norm)
-                        if (saved == null) {
-                            null
-                        } else {
-                            val local = UrlTools.assetLocalUrl(siteId, saved)
-                            resolved[norm] = local
-                            local
-                        }
-                    }
-                }
-            }
-        }
-
-        doc.select("link[rel~=(?i)stylesheet][href]").forEach { link ->
-            val local = localFor(link.attr("href")) ?: return@forEach
-            link.attr("href", local)
-        }
-
-        doc.select(
-            "img[src], picture source[src], video[poster], input[type=image][src], " +
-                "link[rel~=(?i)icon][href], link[rel=apple-touch-icon][href], audio[src], video[src]"
-        ).forEach { element ->
-            val attribute = when {
-                element.hasAttr("poster") -> "poster"
-                element.tagName() == "link" -> "href"
-                else -> "src"
-            }
-            val local = localFor(element.attr(attribute)) ?: return@forEach
-            element.attr(attribute, local)
-        }
-
-        doc.select("img[srcset], picture source[srcset]").forEach { element ->
-            PageProcessor.rewriteSrcset(element, "srcset", localFor)
-        }
-
-        doc.select("[style*=url]").forEach { element ->
-            val style = element.attr("style")
-            val rewritten = PageProcessor.rewriteCssUrls(style, localFor)
-            if (rewritten != style) element.attr("style", rewritten)
-        }
     }
 
     private fun pageTitle(doc: Document, url: String): String {
@@ -289,11 +388,83 @@ class Crawler(
             ?: UrlTools.hostOf(url)
             ?: url
     }
+
+    private fun report(currentUrl: String) {
+        val progress = synchronized(lock) {
+            CrawlProgress(
+                done = pageCount,
+                total = pageCount + queue.size + inFlight.size,
+                assets = assetCount,
+                bytes = totalBytes,
+                currentUrl = currentUrl
+            )
+        }
+        onProgress(progress)
+    }
+
+    private fun persist(complete: Boolean) {
+        synchronized(lock) {
+            val pending = ArrayList<QueuedPage>(queue.size + inFlight.size)
+            pending.addAll(queue)
+            inFlight.forEach { (url, depth) -> pending.add(QueuedPage(url, depth)) }
+            val stillVisited = visited.filterNot { inFlight.containsKey(it) }
+
+            stateStore.save(
+                CrawlState(
+                    startUrl = startUrl,
+                    host = host,
+                    title = siteTitle,
+                    createdAt = createdAt,
+                    depth = options.depth,
+                    maxPages = options.maxPages,
+                    useSitemap = options.useSitemap,
+                    queue = pending,
+                    visited = stillVisited,
+                    pageCount = pageCount,
+                    assetCount = assetCount,
+                    bytes = totalBytes,
+                    startPageFile = startPageFile,
+                    lastPageUrl = lastPageUrl.ifBlank { startUrl },
+                    lastPageFile = lastPageFile
+                )
+            )
+            index.upsert(snapshot(complete))
+        }
+    }
+
+    private fun finalize(): SiteInfo = synchronized(lock) {
+        stateStore.clear()
+        val site = snapshot(true)
+        index.upsert(site)
+        completed = true
+        site
+    }
+
+    private fun snapshot(complete: Boolean): SiteInfo = SiteInfo(
+        id = siteId,
+        startUrl = startUrl,
+        title = siteTitle.ifBlank { host },
+        host = host,
+        createdAt = createdAt,
+        updatedAt = System.currentTimeMillis(),
+        pageCount = pageCount,
+        assetCount = assetCount,
+        bytes = totalBytes,
+        startPageFile = startPageFile,
+        lastPageUrl = lastPageUrl.ifBlank { startUrl },
+        lastPageFile = lastPageFile.ifBlank { startPageFile },
+        complete = complete
+    )
+
+    private companion object {
+        val cssUrlRegex = Regex("""url\(\s*(['"]?)([^'")]+)\1\s*\)""", RegexOption.IGNORE_CASE)
+    }
 }
 
 /**
- * Downloads and stores one resource, rewriting CSS files as they are saved so
- * that fonts and background images referenced from stylesheets also work.
+ * Downloads and stores resources. HTTP fetches are bounded by a global
+ * semaphore; CSS files are rewritten while saving so nested fonts and
+ * background images are saved too.
  */
 private class AssetStore(
     private val http: Http,
@@ -302,15 +473,16 @@ private class AssetStore(
     private val maxBytes: Int,
     private val onSaved: (Long) -> Unit
 ) {
-    private val saved = HashMap<String, String>()
-    private val failed = HashSet<String>()
+    private val saved = ConcurrentHashMap<String, String>()
+    private val failed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val limit = Semaphore(ASSET_CONCURRENCY)
 
     suspend fun save(url: String, depth: Int = 0): String? {
         val norm = UrlTools.normalize(url) ?: return null
         saved[norm]?.let { return it }
-        if (norm in failed) return null
+        if (failed.contains(norm)) return null
 
-        val fetched = http.get(norm, maxBytes) ?: run {
+        val fetched = limit.withPermit { http.get(norm, maxBytes) } ?: run {
             failed.add(norm)
             return null
         }

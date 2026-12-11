@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.scrweb.crawl.CrawlManager
 import com.scrweb.crawl.CrawlOptions
+import com.scrweb.crawl.UrlTools
 import com.scrweb.data.Settings
 import com.scrweb.data.SiteInfo
 import kotlinx.coroutines.launch
@@ -79,6 +80,7 @@ fun HomeScreen(
     snackbarHost: SnackbarHostState,
     onOpen: (SiteInfo) -> Unit,
     onDelete: (SiteInfo) -> Unit,
+    onResume: (SiteInfo) -> Unit,
     onStart: (String, CrawlOptions) -> Unit,
     onCancel: () -> Unit,
     onDismissError: () -> Unit
@@ -116,6 +118,17 @@ fun HomeScreen(
         settings.maxPages = maxPages
         settings.sitemap = sitemap
         val fullUrl = if (input.contains("://")) input else "https://$input"
+
+        val normalizedInput = UrlTools.normalize(fullUrl)
+        val resumable = normalizedInput?.let { target ->
+            sites.firstOrNull { !it.complete && UrlTools.normalize(it.startUrl) == target }
+        }
+        if (resumable != null) {
+            scope.launch { snackbarHost.showSnackbar("Resuming “${resumable.title}”") }
+            onResume(resumable)
+            return
+        }
+
         onStart(
             fullUrl,
             CrawlOptions(depth = depth, maxPages = maxPages, useSitemap = sitemap)
@@ -325,7 +338,8 @@ fun HomeScreen(
                 SiteCard(
                     site = site,
                     onOpen = { onOpen(site) },
-                    onDelete = { deleteTarget = site }
+                    onDelete = { deleteTarget = site },
+                    onResume = { onResume(site) }
                 )
             }
 
@@ -348,6 +362,7 @@ fun HomeScreen(
                     Text("• Articles linked from an article are downloaded too, along with their pictures.")
                     Text("• Scripts, iframes, trackers and common ad containers are removed.")
                     Text("• Sitemap reading finds articles that are not linked from the home page.")
+                    Text("• Pages and pictures download in parallel; pause any time and tap Resume on the site card to continue later.")
                     Text("• Pages that point to another website are opened in your browser instead.")
                     Text(
                         "Limits: videos and content that only appears after tapping or logging in " +
@@ -432,7 +447,12 @@ private fun DownloadProgressCard(crawl: CrawlManager.State, onCancel: () -> Unit
 }
 
 @Composable
-private fun SiteCard(site: SiteInfo, onOpen: () -> Unit, onDelete: () -> Unit) {
+private fun SiteCard(
+    site: SiteInfo,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+    onResume: () -> Unit
+) {
     Card {
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(16.dp),
@@ -459,11 +479,22 @@ private fun SiteCard(site: SiteInfo, onOpen: () -> Unit, onDelete: () -> Unit) {
                     "${site.pageCount} pages · ${site.assetCount} files · ${formatBytes(site.bytes)}",
                     style = MaterialTheme.typography.labelSmall
                 )
-                Text(
-                    "Saved ${formatWhen(site.updatedAt)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (site.complete) {
+                    Text(
+                        "Saved ${formatWhen(site.updatedAt)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "Paused · ${site.pageCount} pages saved · tap Resume",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+            if (!site.complete) {
+                TextButton(onClick = onResume) { Text("Resume") }
             }
             IconButton(onClick = onDelete) {
                 Icon(Icons.Default.Delete, contentDescription = "Delete saved copy")
